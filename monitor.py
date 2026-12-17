@@ -61,7 +61,7 @@ SITES = [
     },
 ]
 
-PMGSY_URL = "https://pmgsytendersasm.gov.in/nicgep/app?page=Home&service=page"
+PMGSY_URL = "https://pmgsytendersasm.gov.in/"
 ONGC_URL = "https://tenders.ongc.co.in/web/tendersweb"
 TENDER_FILE = "seen_tenders.json"
 
@@ -157,6 +157,34 @@ def send_telegram(message):
                 print(f"Telegram API error for {target}: {resp.status_code} {resp.text}")
         except requests.RequestException as e:
             print(f"Telegram error for {target}: {e}")
+
+
+def warn_once(key, message):
+    """Send a Telegram warning to the owner at most once per day per key."""
+    from datetime import datetime, timezone, timedelta
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM bot_meta WHERE key = %s", (f"warn_{key}",))
+        row = cur.fetchone()
+        if row and row[0] == today:
+            cur.close(); conn.close()
+            return
+        cur.execute("""
+            INSERT INTO bot_meta (key, value) VALUES (%s, %s)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """, (f"warn_{key}", today))
+        conn.commit()
+        cur.close(); conn.close()
+    except Exception as e:
+        print(f"warn_once DB error: {e}")
+    if BOT_TOKEN and CHAT_ID:
+        try:
+            requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                          json={"chat_id": CHAT_ID, "text": message, "parse_mode": "HTML"}, timeout=30)
+        except requests.RequestException as e:
+            print(f"Telegram error: {e}")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -284,6 +312,8 @@ def process_site(site, seen_tenders):
 
     tenders = parse_entries(tender_lines)
     print(f"Tenders found: {len(tenders)}")
+    if not tenders:
+        warn_once(f"{name}_zero", f"⚠️ <b>{display}</b>: the site returned no tenders. It may have changed — please check the scraper.")
 
     # Map title -> detail link from the raw homepage HTML
     title_to_link = {}
@@ -354,115 +384,122 @@ def process_site(site, seen_tenders):
 
 # ── PMGSY Scraper ─────────────────────────────────────────────────────────────
 
+PMGSY_API = "https://pmgsytendersasm.gov.in/nggepnic_home_service/home"
+
+
+def _pmgsy_find_token(obj):
+    """Return the first string value whose key contains 'token' (any depth)."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if "token" in k.lower() and isinstance(v, str) and v:
+                return v
+        for v in obj.values():
+            found = _pmgsy_find_token(v)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _pmgsy_find_token(v)
+            if found:
+                return found
+    return ""
+
+
+def _pmgsy_get_token(session):
+    """The new PMGSY site hands out an anonymous token via getToken.
+    Exact URL/format is not confirmed, so try the likely variants and log
+    what happens so it can be tuned from the Actions log."""
+    for method in ("POST", "GET"):
+        url = f"{PMGSY_API}/getToken"
+        try:
+            r = session.request(method, url, json={} if method == "POST" else None, timeout=30)
+            print(f"PMGSY: getToken {method} → {r.status_code} {r.text[:80].replace(chr(10), ' ')}")
+            if r.status_code != 200:
+                continue
+            token = _pmgsy_find_token(r.json()) if "json" in r.headers.get("Content-Type", "") else ""
+            if token:
+                return token
+            if r.text.strip() and len(r.text) < 4000 and "<" not in r.text[:5]:
+                return r.text.strip().strip('"')
+        except (requests.RequestException, ValueError) as e:
+            print(f"PMGSY: getToken {method} failed: {e}")
+    return ""
+
+
+def _pmgsy_post(session, path, payload, retry_with_token=True):
+    url = f"{PMGSY_API}/{path}"
+    for attempt in range(2):
+        try:
+            r = session.post(url, json=payload, timeout=45)
+            if r.status_code in (401, 403) and retry_with_token and attempt == 0:
+                token = _pmgsy_get_token(session)
+                if token:
+                    session.headers["authorization"] = f"Bearer {token}"
+                    session.headers["client-security-token"] = token
+                    continue
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError) as e:
+            print(f"PMGSY: {path} failed (attempt {attempt + 1}): {e}")
+    return None
+
+
 def fetch_pmgsy_tenders():
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept": "application/json, text/plain, */*",
         "Accept-Language": "en-IN,en;q=0.9",
-        "Connection": "keep-alive",
-        "Upgrade-Insecure-Requests": "1",
+        "Content-Type": "application/json",
+        "Origin": "https://pmgsytendersasm.gov.in",
+        "Referer": "https://pmgsytendersasm.gov.in/",
     })
 
     print("\n--- Processing pmgsy ---")
-    resp = None
+    data = None
     for attempt in range(3):
-        try:
-            print(f"PMGSY: Attempt {attempt + 1}/3...")
-            resp = session.get(PMGSY_URL, timeout=60)
-            resp.raise_for_status()
+        print(f"PMGSY: Attempt {attempt + 1}/3...")
+        data = _pmgsy_post(session, "get-home-page-active-tenders", {})
+        if data and data.get("latestTenders", {}).get("latestTendersList"):
             break
-        except requests.RequestException as e:
-            print(f"PMGSY: Attempt {attempt + 1} failed: {e}")
-            if attempt == 2:
-                print("PMGSY: All attempts failed, skipping")
-                return []
+        data = None
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    if not data:
+        print("PMGSY: could not load tender list")
+        warn_once("pmgsy_zero", "⚠️ <b>PMGSY Assam</b>: the site returned no tenders. It may have changed again — please check the scraper.")
+        return []
 
-    tender_links = []
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        text = a.text.strip()
-        if "component=%24DirectLink&" in href and "DirectLink_" not in href and text:
-            full_url = href if href.startswith("http") else "https://pmgsytendersasm.gov.in" + href
-            tender_links.append((text, full_url))
-
-    print(f"PMGSY: Found {len(tender_links)} tender links")
-
-    text_lines = [l.strip() for l in soup.get_text("\n", strip=True).splitlines() if l.strip()]
-    homepage_entries = {}
-    try:
-        idx = text_lines.index("Bid Opening Date") + 1
-        data = text_lines[idx:]
-        for i in range(0, len(data), 4):
-            chunk = data[i:i+4]
-            if len(chunk) < 4:
-                continue
-            title, ref, closing, opening = chunk
-            clean = re.sub(r'^\d+\.\s*', '', title).strip()
-            homepage_entries[clean] = {"ref": ref, "closing": closing, "opening": opening}
-    except ValueError:
-        pass
+    items = data["latestTenders"]["latestTendersList"]
+    print(f"PMGSY: Found {len(items)} tenders")
 
     results = []
-    for raw_title, link in tender_links:
-        clean_title = re.sub(r'^\d+\.\s*', '', raw_title).strip()
-        entry = homepage_entries.get(clean_title, {})
-        detail_title = clean_title
-        location = ""
-        pincode = ""
-        value = ""
-        category = ""
-        tender_id = ""
+    for item in items:
+        road_code = (item.get("tenderTitle") or "").strip()
+        detail_title = road_code
+        location = pincode = value = category = tender_id = ""
 
-        try:
-            detail_resp = session.get(link, timeout=30)
-            if detail_resp.status_code == 200 and "Stale Session" not in detail_resp.text:
-                dsoup = BeautifulSoup(detail_resp.text, "html.parser")
-                dtext = dsoup.get_text("\n", strip=True)
-
-                wd_match = re.search(r"Work Description\s*\n(.+)", dtext)
-                if wd_match:
-                    detail_title = wd_match.group(1).strip()
-
-                # Location and Pincode appear together in the Work Item
-                # Details section — match Pincode that immediately follows
-                # Location to avoid grabbing an unrelated pincode elsewhere
-                loc_pin_match = re.search(
-                    r"Location\s*\n(.+)\s*\nPincode\s*\n(\d+)", dtext
-                )
-                if loc_pin_match:
-                    location = loc_pin_match.group(1).strip()
-                    pincode = loc_pin_match.group(2).strip()
-                else:
-                    loc_match = re.search(r"Location\s*\n(.+)", dtext)
-                    if loc_match:
-                        location = loc_match.group(1).strip()
-
-                value_match = re.search(r"Tender Value in ₹\s*\n([\d,]+)", dtext)
-                if value_match:
-                    value = value_match.group(1).strip()
-
-                category_match = re.search(r"Product Category\s*\n(.+)", dtext)
-                if category_match:
-                    category = category_match.group(1).strip()
-
-                tid_match = re.search(r"Tender ID\s*\n(\S+)", dtext)
-                if tid_match:
-                    tender_id = tid_match.group(1).strip()
-
-                print(f"PMGSY: {clean_title} → Location: {location} Pincode: {pincode} Value: {value} Category: {category} TenderID: {tender_id}")
-
-        except requests.RequestException as e:
-            print(f"PMGSY: Detail fetch failed for {clean_title}: {e}")
+        detail = _pmgsy_post(session, "tender-details", {"workItemId": item.get("id", "")})
+        if detail:
+            try:
+                wi = detail["tenderOtherInfo"]["tenderWorkItemDetails"]
+                wd = re.sub(r"\s+", " ", wi.get("workDescription") or "").strip()
+                if wd:
+                    detail_title = wd
+                location = (wi.get("location") or "").strip()
+                pincode = str(wi.get("pincode") or "")
+                value = wi.get("tenderValue") or ""
+                category = wi.get("productCategory") or ""
+                tender_id = detail.get("tenderDetails", {}).get("tenderId", "")
+            except (KeyError, TypeError) as e:
+                print(f"PMGSY: unexpected detail format for {road_code}: {e}")
+        print(f"PMGSY: {road_code} → Location: {location} Pincode: {pincode} Value: {value} Category: {category} TenderID: {tender_id}")
 
         results.append({
             "title": detail_title,
-            "road_code": clean_title,
-            "ref": entry.get("ref", ""),
-            "closing": entry.get("closing", ""),
-            "opening": entry.get("opening", ""),
+            "road_code": road_code,
+            "ref": item.get("referenceNo", ""),
+            "closing": item.get("closingDate", ""),
+            "opening": item.get("BidOpeningDate", ""),
             "location": location,
             "pincode": pincode,
             "value": value,
