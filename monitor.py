@@ -50,13 +50,15 @@ SITES = [
     {
         "name": "assamtenders",
         "display": "Assamtenders",
-        "url": "https://assamtenders.gov.in/nicgep/app",
+        "url": "https://assamtenders.gov.in/",
+        "api": "https://assamtenders.gov.in/nggepnic_home_service/home",
         "watchlist": WATCHLIST,
     },
     {
         "name": "etenders",
         "display": "Etenders",
-        "url": "https://etenders.gov.in/eprocure/app",
+        "url": "https://etenders.gov.in/",
+        "api": "https://etenders.gov.in/nggepnic_home_service/home",
         "watchlist": ETENDERS_WATCHLIST,
     },
 ]
@@ -351,46 +353,39 @@ def process_site(site, seen_tenders):
 
     print(f"\n--- Processing {name} ---")
 
+    api = site["api"]
     session = make_session()
-    session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Content-Type": "application/json",
+        "Origin": url.rstrip("/"),
+        "Referer": url,
+    })
 
-    html = None
+    data = None
     for attempt in range(3):
-        try:
-            print(f"{name}: Attempt {attempt + 1}/3...")
-            response = session.get(url, timeout=60)
-            response.raise_for_status()
-            html = response.text
+        print(f"{name}: Attempt {attempt + 1}/3...")
+        data = _pmgsy_post(session, "get-home-page-active-tenders", {}, api=api)
+        if data and data.get("latestTenders", {}).get("latestTendersList"):
             break
-        except requests.RequestException as e:
-            print(f"{name}: Attempt {attempt + 1} failed: {e}")
-            if attempt == 2:
-                print(f"ERROR: Could not reach {url} after 3 attempts")
-                return False
+        data = None
 
-    soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text("\n", strip=True)
-
-    tender_lines = extract_section(
-        text,
-        "Tender Title",
-        "Latest Tenders updates every 15 mins."
-    )
-
-    tenders = parse_entries(tender_lines)
+    tenders = []
+    if data:
+        for item in data["latestTenders"]["latestTendersList"]:
+            tenders.append({
+                "title": re.sub(r"\s+", " ", item.get("tenderTitle") or "").strip(),
+                "ref": item.get("referenceNo", ""),
+                "closing": item.get("closingDate", ""),
+                "opening": item.get("BidOpeningDate", ""),
+                "id": item.get("id", ""),
+            })
     print(f"Tenders found: {len(tenders)}")
     if not tenders:
         warn_once(f"{name}_zero", f"⚠️ <b>{display}</b>: the site returned no tenders. It may have changed — please check the scraper.")
-
-    # Map title -> detail link from the raw homepage HTML
-    title_to_link = {}
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        link_text = a.text.strip()
-        if "component=%24DirectLink&" in href and "DirectLink_" not in href and link_text:
-            full_url = href if href.startswith("http") else url.split("/nicgep")[0] + href
-            clean = strip_number(link_text)
-            title_to_link[clean] = full_url
+        return False
 
     updated = False
 
@@ -411,9 +406,19 @@ def process_site(site, seen_tenders):
         # so we catch tenders whose title is generic but whose actual
         # Location field is in our watchlist districts.
         details = {"location": "", "pincode": "", "value": "", "category": "", "tender_id": ""}
-        link = title_to_link.get(title)
-        if link:
-            details = fetch_nic_detail(session, link)
+        detail = _pmgsy_post(session, "tender-details", {"workItemId": tender["id"]}, api=api)
+        if detail:
+            try:
+                wi = detail["tenderOtherInfo"]["tenderWorkItemDetails"]
+                details = {
+                    "location": (wi.get("location") or "").strip(),
+                    "pincode": str(wi.get("pincode") or ""),
+                    "value": wi.get("tenderValue") or "",
+                    "category": wi.get("productCategory") or "",
+                    "tender_id": detail.get("tenderDetails", {}).get("tenderId", ""),
+                }
+            except (KeyError, TypeError) as e:
+                print(f"{name}: unexpected detail format: {e}")
 
         location_matched = next((p for p in watchlist if p.lower() in details["location"].lower()), None) if details["location"] else None
 
@@ -472,12 +477,13 @@ def _pmgsy_find_token(obj):
     return ""
 
 
-def _pmgsy_get_token(session):
+def _pmgsy_get_token(session, api=None):
+    api = api or PMGSY_API
     """The new PMGSY site hands out an anonymous token via getToken.
     Exact URL/format is not confirmed, so try the likely variants and log
     what happens so it can be tuned from the Actions log."""
     for method in ("POST", "GET"):
-        url = f"{PMGSY_API}/getToken"
+        url = f"{api}/getToken"
         try:
             r = session.request(method, url, json={} if method == "POST" else None, timeout=30)
             print(f"PMGSY: getToken {method} → {r.status_code} {r.text[:80].replace(chr(10), ' ')}")
@@ -493,13 +499,14 @@ def _pmgsy_get_token(session):
     return ""
 
 
-def _pmgsy_post(session, path, payload, retry_with_token=True):
-    url = f"{PMGSY_API}/{path}"
+def _pmgsy_post(session, path, payload, retry_with_token=True, api=None):
+    api = api or PMGSY_API
+    url = f"{api}/{path}"
     for attempt in range(2):
         try:
             r = session.post(url, json=payload, timeout=45)
             if r.status_code in (401, 403) and retry_with_token and attempt == 0:
-                token = _pmgsy_get_token(session)
+                token = _pmgsy_get_token(session, api)
                 if token:
                     session.headers["authorization"] = f"Bearer {token}"
                     session.headers["client-security-token"] = token
