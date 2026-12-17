@@ -187,6 +187,73 @@ def warn_once(key, message):
             print(f"Telegram error: {e}")
 
 
+# ── Mumbai relay (portals block GitHub's overseas servers) ───────────────────
+
+RELAY_URL = os.getenv("RELAY_URL", "").strip().rstrip("/")
+RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
+
+
+class RelayResponse:
+    def __init__(self, status, text, url, headers):
+        self.status_code = status
+        self.text = text
+        self.url = url
+        self.headers = headers
+
+    def json(self):
+        return json.loads(self.text)
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} error for {self.url}")
+
+
+class RelaySession:
+    """Looks like requests.Session but sends every request through the
+    Mumbai relay, keeping cookies between calls."""
+
+    def __init__(self):
+        self.headers = {}
+        self.cookies = {}
+
+    def request(self, method, url, json=None, timeout=30, **kwargs):
+        hdrs = dict(self.headers)
+        body = None
+        if json is not None:
+            import json as _json
+            body = _json.dumps(json)
+            hdrs.setdefault("Content-Type", "application/json")
+        try:
+            r = requests.post(
+                f"{RELAY_URL}/api/tender",
+                json={"url": url, "method": method, "headers": hdrs,
+                      "body": body, "cookies": self.cookies},
+                headers={"x-relay-secret": RELAY_SECRET},
+                timeout=timeout + 35,
+            )
+        except requests.RequestException:
+            raise
+        if r.status_code != 200:
+            raise requests.RequestException(f"relay {r.status_code}: {r.text[:150]}")
+        data = r.json()
+        self.cookies.update(data.get("cookies") or {})
+        return RelayResponse(data.get("status", 0), data.get("body", ""),
+                             data.get("url", url), data.get("headers") or {})
+
+    def get(self, url, timeout=30, **kwargs):
+        return self.request("GET", url, timeout=timeout)
+
+    def post(self, url, json=None, timeout=30, **kwargs):
+        return self.request("POST", url, json=json, timeout=timeout)
+
+
+def make_session():
+    """Use the relay when RELAY_URL/RELAY_SECRET are set, else a normal session."""
+    if RELAY_URL and RELAY_SECRET:
+        return RelaySession()
+    return requests.Session()
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def strip_number(title):
@@ -284,7 +351,7 @@ def process_site(site, seen_tenders):
 
     print(f"\n--- Processing {name} ---")
 
-    session = requests.Session()
+    session = make_session()
     session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
 
     html = None
@@ -445,7 +512,7 @@ def _pmgsy_post(session, path, payload, retry_with_token=True):
 
 
 def fetch_pmgsy_tenders():
-    session = requests.Session()
+    session = make_session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "application/json, text/plain, */*",
